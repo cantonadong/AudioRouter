@@ -7,7 +7,7 @@ use crate::model::{App, Device, Model, Scenario};
 use crate::win32::{CloseHandle, Handle, PostMessageW};
 use com::*;
 use notify::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ptr::null_mut;
 use std::sync::{
     Arc, Mutex,
@@ -373,7 +373,8 @@ struct Backend {
     default: Option<String>,
     config: Config,
     seen_keys: HashSet<String>,
-    applied: HashMap<(u32, String), Option<String>>,
+    applied: HashMap<(u32, String), (Option<String>, Vec<String>)>,
+    route_error: Option<String>,
     processes: HashMap<u32, TrackedProcess>,
     startup: bool,
     dirty: Option<Instant>,
@@ -401,6 +402,7 @@ impl Backend {
             config: Config::load(),
             seen_keys: HashSet::new(),
             applied: HashMap::new(),
+            route_error: None,
             processes: HashMap::new(),
             startup: crate::platform::startup_enabled(),
             dirty: None,
@@ -538,9 +540,11 @@ impl Backend {
             }
         }
         let active: HashSet<_> = self
-            .processes
+            .endpoints
             .iter()
-            .map(|(pid, p)| (*pid, p.key.clone()))
+            .flat_map(|d| &d.sessions)
+            .filter(|s| s.pid != 0 && s.control.number(3).is_ok_and(|state| state != 2))
+            .map(|s| (s.pid, s.key.clone()))
             .collect();
         self.applied.retain(|key, _| active.contains(key));
         Ok(())
@@ -653,20 +657,15 @@ impl Backend {
             return Ok(());
         };
         let active: HashSet<_> = self.endpoints.iter().map(|d| d.id.clone()).collect();
-        let mut processes = BTreeMap::new();
-        for (pid, process) in &self.processes {
-            processes.insert((*pid, process.key.clone()), ());
-        }
-        for endpoint in &self.endpoints {
-            for session in &endpoint.sessions {
-                if session.pid != 0 && session.control.number(3).unwrap_or(0) != 2 {
-                    processes.insert((session.pid, session.key.clone()), ());
-                }
-            }
-        }
+        let processes: BTreeSet<_> = self.endpoints.iter()
+            .flat_map(|d| &d.sessions)
+            .filter(|s| s.pid != 0 && s.key != "__system_sounds__"
+                && s.control.number(3).is_ok_and(|state| state != 2))
+            .map(|s| (s.pid, s.key.clone()))
+            .collect();
         let mut imported = false;
         let mut error = None;
-        for ((pid, key), _) in processes {
+        for (pid, key) in processes {
             if self.seen_keys.insert(key.clone())
                 && !clear_unpinned && !self.config.managed_default
                 && !self.config.routes.contains_key(&key)
@@ -678,22 +677,57 @@ impl Backend {
             }
             // Follow default by clearing the Windows override, not by pinning
             // the process to the endpoint that happens to be default now.
-            let desired = match self.config.routes.get(&key) {
-                Some(id) if active.contains(id) => Some(id.clone()),
-                Some(_) => self.default.clone()
-                    .or_else(|| self.endpoints.first().map(|d| d.id.clone())),
-                None => None,
-            };
+            let desired = self.config.routes.get(&key).filter(|id| active.contains(*id)).cloned();
             let cache_key = (pid, key);
-            if self.applied.get(&cache_key) == Some(&desired) {
+            let target = desired.as_ref().or(self.default.as_ref());
+            let wrong_endpoint_sessions: Vec<_> = self.endpoints.iter()
+                .filter(|endpoint| target.is_some_and(|id| id != &endpoint.id))
+                .flat_map(|endpoint| &endpoint.sessions)
+                .filter(|session| session.pid == pid && session.key == cache_key.1
+                    && session.control.number(3).ok() == Some(1))
+                .map(|session| session.id.clone())
+                .collect();
+            // An idle session can start streaming on the old device after policy was saved.
+            if self.applied.get(&cache_key).is_some_and(|(saved, _)| saved == &desired)
+                && wrong_endpoint_sessions.is_empty()
+            {
+                self.applied.insert(cache_key, (desired, wrong_endpoint_sessions));
                 continue;
             }
+            let applied = (desired, wrong_endpoint_sessions);
+            if self.applied.get(&cache_key) == Some(&applied) {
+                continue;
+            }
+            let desired = &applied.0;
             if desired.is_none() && self.default.is_none() {
                 continue;
             }
-            match routing.set(pid, desired.as_deref()) {
+            let result = routing.set(pid, desired.as_deref()).or_else(|error| {
+                // Chromium can host playback in a utility process whose PID Windows rejects.
+                for (&other_pid, process) in &self.processes {
+                    if other_pid != pid && process.key == cache_key.1 && process.alive()
+                        && routing.set(other_pid, desired.as_deref()).is_ok()
+                    {
+                        config::log(&format!("应用输出路由已通过同应用进程保存：PID {pid} -> {other_pid}"));
+                        return Ok(());
+                    }
+                }
+                Err(error)
+            });
+            match result {
                 Ok(()) => {
-                    self.applied.insert(cache_key, desired);
+                    if self.config.explicit_routes.contains(&cache_key.1) {
+                        let sessions: Vec<_> = self.endpoints.iter()
+                            .flat_map(|endpoint| endpoint.sessions.iter()
+                                .filter(move |session| session.pid == pid)
+                                .map(move |session| (&endpoint.name, session.control.number(3).ok())))
+                            .collect();
+                        config::log(&format!(
+                            "应用路由写入已确认：{} PID {pid}，目标 {}，当前会话 {sessions:?}（1=播放中）",
+                            cache_key.1, desired.as_deref().unwrap_or("默认")
+                        ));
+                    }
+                    self.applied.insert(cache_key, applied);
                 }
                 Err(problem) => {
                     if error.is_none() {
@@ -705,6 +739,10 @@ impl Backend {
         if imported {
             self.mark_dirty();
         }
+        if error.is_none() && self.error == self.route_error {
+            self.error = None;
+        }
+        self.route_error = error.clone();
         if let Some(error) = error {
             Err(error)
         } else {
@@ -790,22 +828,6 @@ impl Backend {
                 {
                     return Err("播放设备已断开".into());
                 }
-                self.refresh_processes();
-                let routing = self.routing.as_ref().unwrap();
-                let mut pids: HashSet<_> = self
-                    .endpoints
-                    .iter()
-                    .flat_map(|d| d.sessions.iter())
-                    .filter(|s| s.key == app && s.pid != 0 && s.control.number(3).unwrap_or(0) != 2)
-                    .map(|s| s.pid)
-                    .collect();
-                pids.extend(self.processes.iter().filter(|(_,p)| p.key == app).map(|(&pid,_)| pid));
-                if pids.is_empty() {
-                    return Err("应用音频会话已结束，请重新播放后再选择设备".into());
-                }
-                for pid in pids {
-                    routing.set(pid, device.as_deref())?;
-                }
                 if let Some(device) = device {
                     self.config.explicit_routes.insert(app.clone());
                     self.config.routes.insert(app.clone(), device);
@@ -866,16 +888,12 @@ impl Backend {
             if self.config.hidden_apps.contains_key(key) { continue; }
             let preferred_route = if key == "__system_sounds__" { None } else { self.config.routes.get(key).cloned() };
             let route = preferred_route.as_ref().and_then(|id| ordered.iter().position(|d| &d.id == id));
-            // A persisted preference is not evidence that an existing stream moved.
-            // Keep the app under its real active endpoint until Windows creates
-            // the replacement session. Ignore inactive sessions left on old devices.
+            // Active sessions show the real output. Idle apps follow their selected output.
             let active_on = |index: usize| ordered[index].sessions.iter().any(|s|
                 s.key == key && s.control.number(3).unwrap_or(0) == 1);
             let target = route.filter(|&index| active_on(index))
                 .or_else(|| (0..ordered.len()).find(|&index| active_on(index)))
-                .or_else(|| route.filter(|&index| ordered[index].sessions.iter().any(|s| s.key == key)))
-                .or_else(|| (0..ordered.len()).find(|&index| ordered[index].sessions.iter().any(|s| s.key == key)))
-                .unwrap_or(default);
+                .unwrap_or_else(|| route.unwrap_or(default));
             let representative = ordered.get(target).and_then(|d| d.sessions.iter().find(|s| s.key == key)).unwrap_or(sessions[0]);
             let expected = route.unwrap_or(default);
             if active_on(target) && target != expected && route_warning.is_none() {
@@ -1012,7 +1030,8 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
             let processes_changed = backend.as_mut().is_some_and(|b| b.refresh_processes());
             if backend.as_ref().is_some_and(|b|
                 b.endpoints.iter().flat_map(|d| &d.sessions).any(|s| !s.process_running())
-                    || b.processes.values().any(|p| !p.alive())) || processes_changed {
+                || b.processes.values().any(|p| !p.alive())
+                || b.route_error.is_some()) || processes_changed {
                 flags |= STRUCTURE;
             }
             next_sessions = Instant::now() + Duration::from_secs(2);
@@ -1047,11 +1066,10 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
             backend.applied.clear();
         }
         if flags & (STRUCTURE | DEFAULT) != 0 {
-            if let Err(error) = backend
-                .rebuild()
-                .and_then(|_| backend.enforce_routes(false))
-            {
-                backend.failure(error);
+            if let Err(error) = backend.rebuild().and_then(|_| backend.enforce_routes(false)) {
+                if backend.error.as_ref() != Some(&error) {
+                    backend.failure(error);
+                }
             }
         }
         if flags & DEFAULT != 0 {

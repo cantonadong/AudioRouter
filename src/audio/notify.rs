@@ -173,7 +173,7 @@ unsafe extern "system" fn default_change(this: Raw, flow: i32, _: i32, _: *const
     }
 }
 unsafe extern "system" fn property_change(this: Raw, _: *const u16, _: PropertyKey) -> Hr {
-    unsafe { signal(this, STRUCTURE | ROUTE_INVALIDATED) }
+    unsafe { signal(this, STRUCTURE) }
 }
 static DEVICE_TABLE: DeviceTable = DeviceTable {
     base: BASE,
