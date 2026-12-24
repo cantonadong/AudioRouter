@@ -8,10 +8,63 @@ pub const WHITE: u32 = 0xFFFFFF;
 pub const MUTED: u32 = 0xB6B6B6;
 pub const MENU_BG: u32 = 0x2B2B2B;
 
+/// A memory DC and bitmap reused between frames; it only ever grows.
+#[derive(Clone, Copy, Default)]
+struct Surface { dc: Handle, bitmap: Handle, old: Handle, width: i32, height: i32 }
+impl Surface {
+    /// Returns 0 when GDI cannot create the surface.
+    fn ensure(&mut self, reference: Handle, width: i32, height: i32) -> Handle {
+        if self.dc != 0 && self.width >= width && self.height >= height { return self.dc; }
+        let (width, height) = (width.max(self.width), height.max(self.height));
+        self.release();
+        unsafe {
+            let dc = CreateCompatibleDC(reference);
+            let bitmap = CreateCompatibleBitmap(reference, width, height);
+            if dc == 0 || bitmap == 0 {
+                if bitmap != 0 { DeleteObject(bitmap); }
+                if dc != 0 { DeleteDC(dc); }
+                return 0;
+            }
+            *self = Self { dc, bitmap, old: SelectObject(dc, bitmap), width, height };
+        }
+        self.dc
+    }
+    fn release(&mut self) {
+        if self.dc != 0 {
+            unsafe { SelectObject(self.dc, self.old); DeleteObject(self.bitmap); DeleteDC(self.dc); }
+        }
+        *self = Self::default();
+    }
+}
+#[derive(Default)]
+struct Cache { fonts: Vec<(i32, Handle)>, back: Surface, scratch: Surface }
+thread_local! {
+    static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache::default());
+}
+/// Free drawing resources while the panel is hidden.
+pub fn release_cache() {
+    CACHE.with_borrow_mut(|cache| {
+        for (_, font) in cache.fonts.drain(..) { unsafe { DeleteObject(font); } }
+        cache.back.release();
+        cache.scratch.release();
+    });
+}
+
+pub fn scaled(r: Rect, scale: f64) -> Rect {
+    let px = |n: i32| (n as f64 * scale).round() as i32;
+    Rect::new(px(r.left), px(r.top), px(r.right-r.left), px(r.bottom-r.top))
+}
+pub fn slider_rect(y: i32, width: i32) -> Rect { Rect::new(60, y, width-116, 44) }
+/// Length of the white peak bar in logical pixels.
+pub fn peak_level(width: i32, peak: f32, volume: u8) -> i32 {
+    ((width-130) as f32*peak.clamp(0.0, volume as f32/100.0)).round() as i32
+}
+
 pub struct Canvas {
     pub dc: Handle,
     pub scale: f64,
-    fonts: Vec<(i32, Handle)>,
+    // Window DC clipped to the update region; 0 disables culling.
+    target: Handle,
 }
 
 impl Canvas {
@@ -22,8 +75,16 @@ impl Canvas {
         Self {
             dc,
             scale,
-            fonts: vec![],
+            target: 0,
         }
+    }
+
+    fn culled(&self, r: Rect) -> bool {
+        if self.target == 0 { return false; }
+        // One extra pixel covers rounding differences between edges and sizes.
+        let p = Rect { left: self.px(r.left)-1, top: self.px(r.top)-1,
+            right: self.px(r.right)+1, bottom: self.px(r.bottom)+1 };
+        unsafe { RectVisible(self.target, &p) == 0 }
     }
 
     pub fn px(&self, n: i32) -> i32 {
@@ -31,6 +92,7 @@ impl Canvas {
     }
 
     pub fn fill(&self, r: Rect, color: u32) {
+        if self.culled(r) { return; }
         unsafe {
             let brush = CreateSolidBrush(color);
             let p = Rect {
@@ -45,12 +107,15 @@ impl Canvas {
     }
 
     pub fn text(&mut self, r: Rect, text: &str, size: i32, color: u32, align: u32) {
-        let font = if let Some((_, font)) = self.fonts.iter().find(|(s, _)| *s == size) {
-            *font
+        if self.culled(r) { return; }
+        let pixels = self.px(size);
+        let cached = CACHE.with_borrow(|cache| cache.fonts.iter().find(|(s, _)| *s == pixels).map(|(_, font)| *font));
+        let font = if let Some(font) = cached {
+            font
         } else {
             let font = unsafe {
                 CreateFontW(
-                    -self.px(size),
+                    -pixels,
                     0,
                     0,
                     0,
@@ -66,7 +131,7 @@ impl Canvas {
                     wide("Microsoft YaHei UI").as_ptr(),
                 )
             };
-            self.fonts.push((size, font));
+            CACHE.with_borrow_mut(|cache| cache.fonts.push((pixels, font)));
             font
         };
         unsafe {
@@ -112,6 +177,7 @@ impl Canvas {
     }
 
     pub fn rounded(&self, r: Rect, color: u32, radius: i32) {
+        if self.culled(r) { return; }
         unsafe {
             let brush = CreateSolidBrush(color);
             let old_brush = SelectObject(self.dc, brush);
@@ -132,6 +198,7 @@ impl Canvas {
     }
 
     pub fn circle(&self, r: Rect, color: u32) {
+        if self.culled(r) { return; }
         unsafe {
             let brush = CreateSolidBrush(color);
             let old_brush = SelectObject(self.dc, brush);
@@ -150,18 +217,14 @@ impl Canvas {
     }
 
     fn smooth<F: FnOnce(&mut Canvas)>(&self, rect: Rect, draw: F) {
+        if self.culled(rect) { return; }
         unsafe {
             let width = self.px(rect.right-rect.left);
             let height = self.px(rect.bottom-rect.top);
             if width <= 0 || height <= 0 { return; }
-            let dc = CreateCompatibleDC(self.dc);
-            let bitmap = CreateCompatibleBitmap(self.dc,width*3,height*3);
-            if dc == 0 || bitmap == 0 {
-                if bitmap != 0 { DeleteObject(bitmap); }
-                if dc != 0 { DeleteDC(dc); }
-                return;
-            }
-            let old = SelectObject(dc,bitmap);
+            // Callers never nest smooth(), so one scratch surface is enough.
+            let dc = CACHE.with_borrow_mut(|cache| cache.scratch.ensure(self.dc,width*3,height*3));
+            if dc == 0 { return; }
             StretchBlt(dc,0,0,width*3,height*3,self.dc,self.px(rect.left),self.px(rect.top),width,height,0x00CC0020);
             { let mut canvas = Canvas::new(dc,self.scale*3.0); draw(&mut canvas); }
             let old_mode = SetStretchBltMode(self.dc,4);
@@ -170,7 +233,6 @@ impl Canvas {
             StretchBlt(self.dc,self.px(rect.left),self.px(rect.top),width,height,dc,0,0,width*3,height*3,0x00CC0020);
             SetBrushOrgEx(self.dc,origin.x,origin.y,std::ptr::null_mut());
             SetStretchBltMode(self.dc,old_mode);
-            SelectObject(dc,old); DeleteObject(bitmap); DeleteDC(dc);
         }
     }
     pub fn icon(&self, icon: usize, r: Rect) {
@@ -226,6 +288,7 @@ impl Canvas {
         });
     }
     pub fn volume_symbol(&self, x: i32, y: i32, icon: Handle) {
+        if self.culled(Rect::new(x,y,26,26)) { return; }
         unsafe {
             let size = self.px(26);
             let dc = CreateCompatibleDC(self.dc);
@@ -260,11 +323,11 @@ impl Canvas {
         let start = 68;
         let end = width - 62;
         let knob = start + (end - start) * value as i32 / 100;
-        self.smooth(Rect::new(60,y,width-116,44), |c| {
+        self.smooth(slider_rect(y,width), |c| {
             c.fill(Rect::new(start-60,21,end-start,3),if master {0xAC8464} else {0x666666});
             c.fill(Rect::new(start-60,21,knob-start,3),if muted {0x808080} else {BLUE});
             if !muted && peak > 0.0 {
-                let level = ((end-start) as f32*peak.clamp(0.0,value as f32/100.0)).round() as i32;
+                let level = peak_level(width,peak,value);
                 c.fill(Rect::new(start-60,21,level,3),WHITE);
             }
             c.rounded(Rect::new(knob-64,10,8,24),if focused {WHITE} else if muted {0x999999} else {BLUE},4);
@@ -279,16 +342,6 @@ impl Canvas {
     }
 }
 
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        for &(_, font) in &self.fonts {
-            unsafe {
-                DeleteObject(font);
-            }
-        }
-    }
-}
-
 pub unsafe fn buffered<F: FnOnce(&mut Canvas, i32, i32)>(hwnd: Handle, scale: f64, draw: F) {
     unsafe {
         let mut ps: PaintStruct = std::mem::zeroed();
@@ -296,12 +349,11 @@ pub unsafe fn buffered<F: FnOnce(&mut Canvas, i32, i32)>(hwnd: Handle, scale: f6
         let mut rect = Rect::default();
         GetClientRect(hwnd, &mut rect);
         if rect.right > 0 && rect.bottom > 0 {
-            let buffer = CreateCompatibleDC(dc);
-            let bitmap = CreateCompatibleBitmap(dc, rect.right, rect.bottom);
-            if buffer != 0 && bitmap != 0 {
-                let old = SelectObject(buffer, bitmap);
+            let buffer = CACHE.with_borrow_mut(|cache| cache.back.ensure(dc, rect.right, rect.bottom));
+            if buffer != 0 {
                 {
                     let mut canvas = Canvas::new(buffer, scale);
+                    canvas.target = dc;
                     draw(
                         &mut canvas,
                         (rect.right as f64 / scale).round() as i32,
@@ -309,7 +361,6 @@ pub unsafe fn buffered<F: FnOnce(&mut Canvas, i32, i32)>(hwnd: Handle, scale: f6
                     );
                 }
                 BitBlt(dc, 0, 0, rect.right, rect.bottom, buffer, 0, 0, 0x00CC0020);
-                SelectObject(buffer, old);
             } else {
                 let mut canvas = Canvas::new(dc, scale);
                 draw(
@@ -317,12 +368,6 @@ pub unsafe fn buffered<F: FnOnce(&mut Canvas, i32, i32)>(hwnd: Handle, scale: f6
                     (rect.right as f64 / scale).round() as i32,
                     (rect.bottom as f64 / scale).round() as i32,
                 );
-            }
-            if bitmap != 0 {
-                DeleteObject(bitmap);
-            }
-            if buffer != 0 {
-                DeleteDC(buffer);
             }
         }
         EndPaint(hwnd, &ps);

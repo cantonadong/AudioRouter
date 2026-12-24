@@ -213,11 +213,36 @@ unsafe fn add_tray(ptr: *mut Ui) {
             config::log(&format!("Tray registration failed: error={}", GetLastError()));
             SetTimer((*ptr).hwnd, 10, 2000, null());
         }
-        if (*ptr).tray_present && (*ptr).tray_hook == 0 {
-            TRAY_HWND.store((*ptr).hwnd,std::sync::atomic::Ordering::Release);
-            (*ptr).tray_hook = SetWindowsHookExW(14,Some(tray_mouse_hook),(*ptr).instance,0);
-            if (*ptr).tray_hook == 0 { config::log(&format!("托盘滚轮监听失败：{}",GetLastError())); }
-        }
+    }
+}
+
+// A low-level mouse hook runs for every mouse event in the system, so keep it
+// installed only while the pointer is over the tray icon.
+unsafe fn arm_tray_wheel(ptr: *mut Ui) {
+    unsafe {
+        if (*ptr).tray_hook != 0 { return; }
+        TRAY_HWND.store((*ptr).hwnd,std::sync::atomic::Ordering::Release);
+        (*ptr).tray_hook = SetWindowsHookExW(14,Some(tray_mouse_hook),(*ptr).instance,0);
+        if (*ptr).tray_hook == 0 { config::log(&format!("托盘滚轮监听失败：{}",GetLastError())); return; }
+        SetTimer((*ptr).hwnd, 11, 200, null());
+    }
+}
+unsafe fn disarm_tray_wheel(ptr: *mut Ui) {
+    unsafe {
+        KillTimer((*ptr).hwnd, 11);
+        if (*ptr).tray_hook != 0 { UnhookWindowsHookEx((*ptr).tray_hook); }
+        (*ptr).tray_hook = 0;
+    }
+}
+unsafe fn cursor_over_tray(ptr: *mut Ui) -> bool {
+    unsafe {
+        let identifier = NotifyIconIdentifier { size: size_of::<NotifyIconIdentifier>() as u32,
+            hwnd: (*ptr).hwnd, id: 1, guid: [0;16] };
+        let mut rect = Rect::default();
+        let mut cursor = Point::default();
+        GetCursorPos(&mut cursor) != 0
+            && Shell_NotifyIconGetRect(&identifier, &mut rect) >= 0
+            && rect.contains(cursor)
     }
 }
 
@@ -246,9 +271,9 @@ unsafe fn update_tray_model(ptr: *mut Ui, model: &model::Model) {
         if (*ptr).tray_present {
             let level = model.default.and_then(|i| model.devices.get(i))
                 .map(|d| paint::volume_level(d.volume, d.muted)).unwrap_or(0);
-            let mut data = tray_data(ptr);
             let volume = model.default.and_then(|i| model.devices.get(i)).map(|d| d.volume).unwrap_or(0);
             if (*ptr).tray_level == Some((level,volume)) { return; }
+            let mut data = tray_data(ptr);
             // A tooltip-only change must not resubmit the icon to Explorer.
             if (*ptr).tray_level.is_some_and(|(previous, _)| previous == level) {
                 data.flags = NIF_TIP;
@@ -295,13 +320,7 @@ unsafe extern "system" fn redraw_shell_tip(hwnd: Handle, process: isize) -> i32 
 
 unsafe fn refresh_native_tray_tip(ptr: *mut Ui) {
     unsafe {
-        let identifier = NotifyIconIdentifier { size: size_of::<NotifyIconIdentifier>() as u32,
-            hwnd: (*ptr).hwnd, id: 1, guid: [0;16] };
-        let mut rect = Rect::default();
-        let mut cursor = Point::default();
-        if GetCursorPos(&mut cursor) == 0
-            || Shell_NotifyIconGetRect(&identifier, &mut rect) < 0
-            || !rect.contains(cursor) { return; }
+        if !cursor_over_tray(ptr) { return; }
         let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
         let mut pid = 0;
         if taskbar != 0 && GetWindowThreadProcessId(taskbar, &mut pid) != 0 {
@@ -779,6 +798,7 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, wp: usize, lp: isi
                 if wp == 0 {
                     KillTimer(hwnd, 9);
                     (&mut *ptr).reset_collapses();
+                    paint::release_cache();
                 }
                 (&*ptr).send(audio::Command::Meter(wp != 0));
             }
@@ -786,9 +806,16 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, wp: usize, lp: isi
                 let peaks = (*ptr).audio.as_ref().and_then(|audio| audio.take_peaks());
                 if IsWindowVisible(hwnd) != 0 {
                     if let Some(peaks) = peaks {
-                        if (&mut *ptr).apply_peaks(peaks) { InvalidateRect(hwnd,null(),0); }
+                        let scale = (*ptr).scale;
+                        for rect in (&mut *ptr).apply_peaks(peaks) {
+                            InvalidateRect(hwnd, &paint::scaled(rect, scale), 0);
+                        }
                     }
                 }
+                return 0;
+            }
+            WM_TIMER if !popup && wp == 11 => {
+                if !cursor_over_tray(ptr) { disarm_tray_wheel(ptr); }
                 return 0;
             }
             WM_TIMER if !popup && wp == 9 => {
@@ -1143,6 +1170,7 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, wp: usize, lp: isi
             }
             WM_TRAY if !popup => {
                 match lp as u32 {
+                    WM_MOUSEMOVE => arm_tray_wheel(ptr),
                     WM_LBUTTONUP => {
                         close_menu(ptr);
                         (*ptr).view = ui::View::Panel;

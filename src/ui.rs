@@ -316,25 +316,32 @@ impl Ui {
         for device in &mut self.model.devices { device.collapsed = device.apps.is_empty(); }
         self.relayout();
     }
-    pub fn apply_peaks(&mut self, peaks: HashMap<String,f32>) -> bool {
-        let mut changed = false;
-        for device in &mut self.model.devices {
+    /// Store new peaks and return only the slider areas whose drawn bar changes.
+    pub fn apply_peaks(&mut self, peaks: HashMap<String,f32>) -> Vec<Rect> {
+        let width = self.width;
+        let level = |peak: f32, volume: u8| paint::peak_level(width, peak, volume);
+        let mut changed = Vec::new();
+        for (d, device) in self.model.devices.iter_mut().enumerate() {
             let value = if device.muted { 0.0 } else {
                 peaks.get(&format!("device:{}", device.id)).copied().unwrap_or(0.0).min(device.volume as f32/100.0)
             };
             let next = if value <= 0.0001 { 0.0 } else { value.max(device.peak*0.72) };
-            if (next-device.peak).abs() > 0.002 { changed = true; }
+            if level(next, device.volume) != level(device.peak, device.volume) { changed.push((d, None)); }
             device.peak = next;
-            for app in &mut device.apps {
+            for (a, app) in device.apps.iter_mut().enumerate() {
                 let value = if app.muted || device.muted { 0.0 } else {
                     peaks.get(&app.key).copied().unwrap_or(0.0).min(app.volume as f32/100.0)
                 };
                 let next = if value <= 0.0001 { 0.0 } else { value.max(app.peak*0.72) };
-                if (next-app.peak).abs() > 0.002 { changed = true; }
+                if level(next, app.volume) != level(app.peak, app.volume) { changed.push((d, Some(a))); }
                 app.peak = next;
             }
         }
-        changed
+        if changed.is_empty() { return vec![]; }
+        self.hits.iter().filter_map(|hit| match hit.action {
+            Action::Slide(d, a) if changed.contains(&(d, a)) => Some(paint::slider_rect(hit.rect.top, width)),
+            _ => None,
+        }).collect()
     }
     pub fn desired_height(&self) -> i32 {
         if self.view == View::Settings {

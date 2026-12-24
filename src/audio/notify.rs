@@ -12,6 +12,8 @@ pub const SESSION_VOLUME: u32 = 4;
 pub const COMMAND: u32 = 8;
 pub const DEFAULT: u32 = 16;
 pub const ROUTE_INVALIDATED: u32 = 32;
+/// Devices themselves changed, so endpoints and sessions must be enumerated again.
+pub const RESCAN: u32 = 64;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -160,20 +162,20 @@ struct DeviceTable {
     property: unsafe extern "system" fn(Raw, *const u16, PropertyKey) -> Hr,
 }
 unsafe extern "system" fn device_state(this: Raw, _: *const u16, _: u32) -> Hr {
-    unsafe { signal(this, STRUCTURE | ROUTE_INVALIDATED) }
+    unsafe { signal(this, STRUCTURE | ROUTE_INVALIDATED | RESCAN) }
 }
 unsafe extern "system" fn device_change(this: Raw, _: *const u16) -> Hr {
-    unsafe { signal(this, STRUCTURE | ROUTE_INVALIDATED) }
+    unsafe { signal(this, STRUCTURE | ROUTE_INVALIDATED | RESCAN) }
 }
 unsafe extern "system" fn default_change(this: Raw, flow: i32, _: i32, _: *const u16) -> Hr {
     if flow == 0 {
-        unsafe { signal(this, DEFAULT) }
+        unsafe { signal(this, DEFAULT | RESCAN) }
     } else {
         0
     }
 }
 unsafe extern "system" fn property_change(this: Raw, _: *const u16, _: PropertyKey) -> Hr {
-    unsafe { signal(this, STRUCTURE) }
+    unsafe { signal(this, STRUCTURE | RESCAN) }
 }
 static DEVICE_TABLE: DeviceTable = DeviceTable {
     base: BASE,
@@ -288,6 +290,9 @@ unsafe extern "system" fn session_group(this: Raw, _: *const Guid, _: *const Gui
 unsafe extern "system" fn session_state(this: Raw, _: i32) -> Hr {
     unsafe { signal(this, STRUCTURE) }
 }
+unsafe extern "system" fn session_disconnected(this: Raw, _: i32) -> Hr {
+    unsafe { signal(this, STRUCTURE | RESCAN) }
+}
 static SESSION_TABLE: SessionTable = SessionTable {
     base: BASE,
     name: session_name,
@@ -296,7 +301,7 @@ static SESSION_TABLE: SessionTable = SessionTable {
     channel: session_channel,
     grouping: session_group,
     state: session_state,
-    disconnected: session_state,
+    disconnected: session_disconnected,
 };
 
 pub struct Subscription(pub Raw);

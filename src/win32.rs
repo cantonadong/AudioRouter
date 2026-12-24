@@ -321,6 +321,7 @@ unsafe extern "system" {
         ex: i32,
         ey: i32,
     ) -> i32;
+    pub fn RectVisible(dc: Handle, rect: *const Rect) -> i32;
     pub fn SaveDC(dc: Handle) -> i32;
     pub fn RestoreDC(dc: Handle, saved: i32) -> i32;
     pub fn IntersectClipRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32) -> i32;

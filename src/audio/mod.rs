@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 
 pub const WM_AUDIO_UPDATE: u32 = 0x8004;
 pub const WM_AUDIO_PEAK: u32 = 0x8005;
+// Process starts and exits have no notification. Check often only while visible.
+const VISIBLE_CHECK: Duration = Duration::from_secs(2);
+const HIDDEN_CHECK: Duration = Duration::from_secs(15);
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const MAX_RETRY: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub enum Command {
     Volume {
@@ -375,6 +380,8 @@ struct Backend {
     seen_keys: HashSet<String>,
     applied: HashMap<(u32, String), (Option<String>, Vec<String>)>,
     route_error: Option<String>,
+    // The last enumeration was incomplete, so notifications alone are not enough.
+    needs_rescan: bool,
     processes: HashMap<u32, TrackedProcess>,
     startup: bool,
     dirty: Option<Instant>,
@@ -403,12 +410,13 @@ impl Backend {
             seen_keys: HashSet::new(),
             applied: HashMap::new(),
             route_error: None,
+            needs_rescan: false,
             processes: HashMap::new(),
             startup: crate::platform::startup_enabled(),
             dirty: None,
             error,
         };
-        backend.rebuild()?;
+        backend.rebuild(true)?;
         if let Some(saved) = backend.config.default_device.clone() {
             if backend.default.as_ref() != Some(&saved) && backend.endpoints.iter().any(|d| d.id == saved) {
                 if let Err(error) = policy::set_default(&saved) { backend.failure(error); }
@@ -443,7 +451,19 @@ impl Backend {
             };
         }
     }
-    fn rebuild(&mut self) -> Result<(), String> {
+    /// AudioSes retains memory on every enumeration while session objects are held,
+    /// so only rescan for device changes and explicit refreshes. New sessions
+    /// otherwise arrive through the session-created notification.
+    fn rebuild(&mut self, rescan: bool) -> Result<(), String> {
+        if rescan {
+            self.rescan_devices()?;
+        }
+        self.sync_sessions();
+        Ok(())
+    }
+    fn rescan_devices(&mut self) -> Result<(), String> {
+        self.needs_rescan = true;
+        let mut complete = true;
         let previous_devices: HashSet<_> = self.endpoints.iter().map(|d| d.id.clone()).collect();
         unsafe {
             let enumerate: unsafe extern "system" fn(Raw, i32, u32, *mut Raw) -> Hr =
@@ -476,6 +496,7 @@ impl Backend {
                         Err(error) => {
                             config::log(&error);
                             self.error = Some(error);
+                            complete = false;
                             continue;
                         }
                     },
@@ -483,6 +504,7 @@ impl Backend {
                 if let Err(error) = endpoint.enumerate_sessions(&self.wake) {
                     config::log(&error);
                     self.error = Some(error);
+                    complete = false;
                 }
                 self.endpoints.push(endpoint);
             }
@@ -493,6 +515,10 @@ impl Backend {
             self.applied.clear();
         }
         self.read_default();
+        self.needs_rescan = !complete;
+        Ok(())
+    }
+    fn sync_sessions(&mut self) {
         for (device, control) in self.wake.take_sessions() {
             if let Some(endpoint) = self.endpoints.iter_mut().find(|d| d.id == device) {
                 if let Ok(control) = control.query(&SESSION_CONTROL) {
@@ -501,7 +527,10 @@ impl Backend {
                             match Session::new(control, &self.wake) {
                                 Ok(session) if session.process_running() => endpoint.sessions.push(session),
                                 Ok(_) => {},
-                                Err(error) => config::log(&error),
+                                Err(error) => {
+                                    config::log(&error);
+                                    self.needs_rescan = true;
+                                }
                             }
                         }
                     }
@@ -547,7 +576,6 @@ impl Backend {
             .map(|s| (s.pid, s.key.clone()))
             .collect();
         self.applied.retain(|key, _| active.contains(key));
-        Ok(())
     }
     fn mark_dirty(&mut self) {
         self.dirty = Some(Instant::now() + Duration::from_millis(400));
@@ -838,7 +866,7 @@ impl Backend {
                 self.seen_keys.insert(app.clone());
                 self.applied.retain(|(_, key), _| key != &app);
                 self.mark_dirty();
-                self.rebuild()?;
+                self.rebuild(true)?;
                 self.enforce_routes(false)?;
             }
             Command::Startup(enabled) => {
@@ -846,7 +874,8 @@ impl Backend {
                 self.startup = enabled;
             }
             Command::Refresh => {
-                self.rebuild()?;
+                self.refresh_processes();
+                self.rebuild(true)?;
                 self.read_values(STRUCTURE)?;
                 self.enforce_routes(false)?;
             }
@@ -863,7 +892,7 @@ impl Backend {
             Command::ShowApp(key) => {
                 if self.config.hidden_apps.remove(&key).is_some() {
                     self.mark_dirty();
-                    self.rebuild()?;
+                    self.rebuild(true)?;
                     self.read_values(STRUCTURE)?;
                 }
             }
@@ -1009,7 +1038,10 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
     let mut next_peak = Instant::now();
     // Process exits do not always produce another audio notification (for
     // example, after the app already closed its last stream).
-    let mut next_sessions = Instant::now() + Duration::from_secs(2);
+    let mut next_sessions = Instant::now() + VISIBLE_CHECK;
+    let mut retry_delay = FIRST_RETRY;
+    let mut next_retry: Option<Instant> = None;
+    let mut was_silent = false;
     loop {
         let timeout = backend
             .as_ref()
@@ -1022,6 +1054,14 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
             .unwrap_or(u32::MAX);
         let timeout = if metering { timeout.min(next_peak.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32) } else { timeout };
         let timeout = timeout.min(next_sessions.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32);
+        // Schedule before waiting, so a failure from the last pass is retried on time.
+        if backend.as_ref().is_some_and(|b| b.needs_rescan || b.route_error.is_some()) {
+            next_retry.get_or_insert_with(|| Instant::now() + retry_delay);
+        } else {
+            next_retry = None;
+            retry_delay = FIRST_RETRY;
+        }
+        let timeout = next_retry.map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now()).as_millis() as u32));
         unsafe {
             WaitForSingleObject(wake.event, timeout);
         }
@@ -1030,17 +1070,27 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
             let processes_changed = backend.as_mut().is_some_and(|b| b.refresh_processes());
             if backend.as_ref().is_some_and(|b|
                 b.endpoints.iter().flat_map(|d| &d.sessions).any(|s| !s.process_running())
-                || b.processes.values().any(|p| !p.alive())
-                || b.route_error.is_some()) || processes_changed {
+                || b.processes.values().any(|p| !p.alive())) || processes_changed {
                 flags |= STRUCTURE;
             }
-            next_sessions = Instant::now() + Duration::from_secs(2);
+            next_sessions = Instant::now() + if metering { VISIBLE_CHECK } else { HIDDEN_CHECK };
+        }
+        // Real audio events still retry at once; back off for a lasting failure.
+        if next_retry.is_some_and(|at| Instant::now() >= at) {
+            if let Some(b) = backend.as_mut() {
+                b.refresh_processes();
+                flags |= if b.needs_rescan { STRUCTURE | RESCAN } else { STRUCTURE };
+            }
+            retry_delay = (retry_delay * 2).min(MAX_RETRY);
+            next_retry = Some(Instant::now() + retry_delay);
         }
         let mut commands: Vec<_> = receiver.try_iter().collect();
         commands.retain(|command| {
             if let Command::Meter(enabled) = command {
                 metering = *enabled;
                 next_peak = Instant::now();
+                was_silent = false;
+                if metering { next_sessions = Instant::now(); }
                 false
             } else { true }
         });
@@ -1066,7 +1116,7 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
             backend.applied.clear();
         }
         if flags & (STRUCTURE | DEFAULT) != 0 {
-            if let Err(error) = backend.rebuild().and_then(|_| backend.enforce_routes(false)) {
+            if let Err(error) = backend.rebuild(flags & RESCAN != 0).and_then(|_| backend.enforce_routes(false)) {
                 if backend.error.as_ref() != Some(&error) {
                     backend.failure(error);
                 }
@@ -1101,7 +1151,11 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
             updates.publish(backend.snapshot());
         }
         if metering && Instant::now() >= next_peak {
-            updates.publish_peaks(backend.peaks());
+            let peaks = backend.peaks();
+            // One silent update clears the bars; repeats would only wake the UI.
+            let silent = peaks.values().all(|peak| *peak <= 0.0001);
+            if !silent || !was_silent { updates.publish_peaks(peaks); }
+            was_silent = silent;
             next_peak = Instant::now()+Duration::from_millis(40);
         }
     }
