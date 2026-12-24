@@ -323,7 +323,8 @@ impl Endpoint {
             mute_loaded: false,
         })
     }
-    fn enumerate_sessions(&mut self, wake: &Arc<Wake>) -> Result<(), String> {
+    /// Returns whether every session could be read.
+    fn enumerate_sessions(&mut self, wake: &Arc<Wake>) -> Result<bool, String> {
         unsafe {
             let mut ptr = null_mut();
             let get: unsafe extern "system" fn(Raw, *mut Raw) -> Hr = self.manager.method(5);
@@ -331,6 +332,7 @@ impl Endpoint {
             let enumerator = Com::from_result(ptr)?;
             // GetCount is mandatory before session-created notifications can arrive.
             let count = enumerator.number(3)?;
+            let mut complete = true;
             let mut old: HashMap<_, _> = std::mem::take(&mut self.sessions)
                 .into_iter()
                 .map(|s| (s.id.clone(), s))
@@ -339,6 +341,7 @@ impl Endpoint {
                 let get: unsafe extern "system" fn(Raw, i32, *mut Raw) -> Hr = enumerator.method(4);
                 let mut ptr = null_mut();
                 if get(enumerator.0, i as i32, &mut ptr) < 0 {
+                    complete = false;
                     continue;
                 }
                 let control = Com::from_result(ptr)?.query(&SESSION_CONTROL)?;
@@ -348,7 +351,10 @@ impl Endpoint {
                 } else {
                     match Session::new(control, wake) {
                         Ok(session) => self.sessions.push(session),
-                        Err(error) => config::log(&error),
+                        Err(error) => {
+                            config::log(&error);
+                            complete = false;
+                        }
                     }
                 }
             }
@@ -358,7 +364,7 @@ impl Endpoint {
             self.sessions.retain(Session::process_running);
             self.sessions
                 .sort_by(|a, b| (&a.key, &a.id).cmp(&(&b.key, &b.id)));
-            Ok(())
+            Ok(complete)
         }
     }
 }
@@ -480,6 +486,7 @@ impl Backend {
                 let get: unsafe extern "system" fn(Raw, u32, *mut Raw) -> Hr = collection.method(4);
                 let mut ptr = null_mut();
                 if get(collection.0, i, &mut ptr) < 0 {
+                    complete = false;
                     continue;
                 }
                 let device = Com::from_result(ptr)?;
@@ -501,10 +508,13 @@ impl Backend {
                         }
                     },
                 };
-                if let Err(error) = endpoint.enumerate_sessions(&self.wake) {
-                    config::log(&error);
-                    self.error = Some(error);
-                    complete = false;
+                match endpoint.enumerate_sessions(&self.wake) {
+                    Ok(all) => complete &= all,
+                    Err(error) => {
+                        config::log(&error);
+                        self.error = Some(error);
+                        complete = false;
+                    }
                 }
                 self.endpoints.push(endpoint);
             }
@@ -521,18 +531,21 @@ impl Backend {
     fn sync_sessions(&mut self) {
         for (device, control) in self.wake.take_sessions() {
             if let Some(endpoint) = self.endpoints.iter_mut().find(|d| d.id == device) {
-                if let Ok(control) = control.query(&SESSION_CONTROL) {
-                    if let Ok(id) = control.string(13) {
-                        if !endpoint.sessions.iter().any(|s| s.id == id) {
-                            match Session::new(control, &self.wake) {
-                                Ok(session) if session.process_running() => endpoint.sessions.push(session),
-                                Ok(_) => {},
-                                Err(error) => {
-                                    config::log(&error);
-                                    self.needs_rescan = true;
-                                }
-                            }
+                let found = control.query(&SESSION_CONTROL).and_then(|control| Ok((control.string(13)?, control)));
+                match found {
+                    Ok((id, _)) if endpoint.sessions.iter().any(|s| s.id == id) => {}
+                    Ok((_, control)) => match Session::new(control, &self.wake) {
+                        Ok(session) if session.process_running() => endpoint.sessions.push(session),
+                        Ok(_) => {}
+                        Err(error) => {
+                            config::log(&error);
+                            self.needs_rescan = true;
                         }
+                    },
+                    // The notification is gone, so only a rescan can find this session.
+                    Err(error) => {
+                        config::log(&error);
+                        self.needs_rescan = true;
                     }
                 }
             }
@@ -1052,7 +1065,8 @@ fn worker(receiver: mpsc::Receiver<Command>, wake: Arc<Wake>, updates: Arc<Updat
                     .min(u32::MAX as u128 - 1) as u32
             })
             .unwrap_or(u32::MAX);
-        let timeout = if metering { timeout.min(next_peak.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32) } else { timeout };
+        // Rounded up: waking a fraction of a millisecond early would spin until the deadline.
+        let timeout = if metering && backend.is_some() { timeout.min(next_peak.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(u32::MAX as u128) as u32) } else { timeout };
         let timeout = timeout.min(next_sessions.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32);
         // Schedule before waiting, so a failure from the last pass is retried on time.
         if backend.as_ref().is_some_and(|b| b.needs_rescan || b.route_error.is_some()) {
